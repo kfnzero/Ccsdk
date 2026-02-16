@@ -92,7 +92,11 @@ class DirectoryTools:
         return f"Found {len(results)} match(es):\n" + "\n".join(results)
 
     async def run_command(self, command: str) -> str:
-        """Run a shell command in the working directory. Returns stdout + stderr."""
+        """Run a shell command in the working directory. Returns stdout + stderr.
+
+        No timeout is imposed — some tasks (builds, tests, deployments) can
+        run for a long time and should not be interrupted.
+        """
         try:
             proc = await asyncio.create_subprocess_shell(
                 command,
@@ -100,15 +104,13 @@ class DirectoryTools:
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
             )
-            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=60)
+            stdout, stderr = await proc.communicate()
             output = stdout.decode(errors="replace")
             if stderr:
                 output += "\n[stderr]\n" + stderr.decode(errors="replace")
             if proc.returncode != 0:
                 output += f"\n[exit code: {proc.returncode}]"
-            return output[:10000]  # Limit output size
-        except asyncio.TimeoutError:
-            return "Error: command timed out after 60 seconds"
+            return output
         except Exception as e:
             return f"Error running command: {e}"
 

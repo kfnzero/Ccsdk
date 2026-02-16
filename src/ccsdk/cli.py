@@ -1,4 +1,4 @@
-"""Interactive CLI for the multi-agent orchestrator."""
+"""Interactive CLI and REST API server launcher for the multi-agent orchestrator."""
 
 from __future__ import annotations
 
@@ -22,17 +22,18 @@ def parse_command(user_input: str) -> tuple[str, str]:
     """Parse a user input line into (command, arguments).
 
     Special prefixes:
-        @claude <msg>   - route to Claude
-        @gemini <msg>   - route to Gemini
-        @openai <msg>   - route to OpenAI
-        @all <msg>      - broadcast to all agents
+        @claude <msg>    - route to Claude
+        @gemini <msg>    - route to Gemini
+        @openai <msg>    - route to OpenAI
+        @all <msg>       - broadcast to all agents
         /chain a,b <msg> - chain through agents a then b
-        /cd <path>      - change working directory
-        /agents         - list available agents
-        /use <agent>    - switch default agent
-        /reset          - reset conversation history
-        /help           - show help
-        /quit           - exit
+        /cd <path>       - change working directory
+        /agents          - list available agents
+        /use <agent>     - switch default agent
+        /reset           - reset conversation history
+        /shell <cmd>     - run a raw shell command
+        /help            - show help
+        /quit            - exit
     """
     stripped = user_input.strip()
     if not stripped:
@@ -76,6 +77,7 @@ def show_help() -> None:
         ("@openai <msg>", "Send to OpenAI specifically"),
         ("@all <msg>", "Broadcast to all agents"),
         ("/chain a,b <msg>", "Chain through agents sequentially"),
+        ("/shell <cmd>", "Run a raw shell command directly"),
         ("/cd <path>", "Change working directory"),
         ("/agents", "List available agents"),
         ("/use <agent>", "Switch default agent"),
@@ -91,6 +93,10 @@ def show_help() -> None:
 
 async def run_repl(orchestrator: Orchestrator) -> None:
     """Run the interactive REPL loop."""
+    from ccsdk.shell import ShellSession
+
+    shell_session = ShellSession(orchestrator.config.working_directory)
+
     console.print(
         Panel(
             f"[bold]CCSDK Multi-Agent Orchestrator[/bold]\n"
@@ -124,6 +130,7 @@ async def run_repl(orchestrator: Orchestrator) -> None:
 
         if cmd == "/quit":
             console.print("Goodbye!")
+            await shell_session.stop()
             break
 
         if cmd == "/help":
@@ -153,6 +160,7 @@ async def run_repl(orchestrator: Orchestrator) -> None:
             try:
                 new_path = Path(args).expanduser().resolve()
                 orchestrator.set_working_directory(new_path)
+                shell_session.working_directory = new_path
                 console.print(f"Working directory: [cyan]{new_path}[/cyan]")
             except Exception as e:
                 console.print(f"[red]Error: {e}[/red]")
@@ -161,6 +169,22 @@ async def run_repl(orchestrator: Orchestrator) -> None:
         if cmd == "/reset":
             orchestrator.reset_all()
             console.print("Conversation history cleared.")
+            continue
+
+        if cmd == "/shell":
+            if not args:
+                console.print("[red]Usage: /shell <command>[/red]")
+                continue
+            try:
+                result = await shell_session.run(args)
+                if result.stdout:
+                    console.print(result.stdout)
+                if result.stderr:
+                    console.print(f"[red]{result.stderr}[/red]")
+                if result.exit_code != 0:
+                    console.print(f"[dim]exit code: {result.exit_code}[/dim]")
+            except Exception as e:
+                console.print(f"[red]Error: {e}[/red]")
             continue
 
         if cmd == "/chain":
@@ -217,10 +241,13 @@ async def run_repl(orchestrator: Orchestrator) -> None:
 
 
 def main() -> None:
-    """CLI entry point."""
+    """CLI entry point with subcommands."""
     parser = argparse.ArgumentParser(
         description="CCSDK - Multi-agent orchestrator",
     )
+    subparsers = parser.add_subparsers(dest="command")
+
+    # --- Default (REPL / single-exec) ---
     parser.add_argument(
         "-d", "--directory",
         type=str,
@@ -246,29 +273,100 @@ def main() -> None:
         help="Agent to use (claude, gemini, openai)",
     )
 
+    # --- serve subcommand ---
+    serve_parser = subparsers.add_parser("serve", help="Start the REST API server")
+    serve_parser.add_argument(
+        "-d", "--directory",
+        type=str,
+        default=".",
+        help="Working directory for agent operations",
+    )
+    serve_parser.add_argument(
+        "--env",
+        type=str,
+        default=None,
+        help="Path to .env file",
+    )
+    serve_parser.add_argument(
+        "-p", "--port",
+        type=int,
+        default=8000,
+        help="Port to listen on (default: 8000)",
+    )
+    serve_parser.add_argument(
+        "--host",
+        type=str,
+        default="0.0.0.0",
+        help="Host to bind to (default: 0.0.0.0)",
+    )
+    serve_parser.add_argument(
+        "--reload",
+        action="store_true",
+        help="Enable auto-reload for development",
+    )
+
     args = parser.parse_args()
+
+    if args.command == "serve":
+        _run_server(args)
+    elif args.execute:
+        _run_once(args)
+    else:
+        _run_repl(args)
+
+
+def _run_server(args) -> None:
+    """Start the FastAPI server."""
+    import uvicorn
+
+    from ccsdk.api import create_app
+    from ccsdk.config import Config
 
     config = Config.load(env_file=args.env)
     config.working_directory = Path(args.directory).expanduser().resolve()
 
+    app = create_app(config)
+
+    console.print(
+        Panel(
+            f"[bold]CCSDK REST API Server[/bold]\n"
+            f"Working directory: [cyan]{config.working_directory}[/cyan]\n"
+            f"Listening on: [green]http://{args.host}:{args.port}[/green]\n"
+            f"API docs: [green]http://{args.host}:{args.port}/docs[/green]\n"
+            f"Available agents: [yellow]{', '.join(config.available_agents()) or 'none'}[/yellow]",
+            title="Server Starting",
+            border_style="blue",
+        )
+    )
+
+    uvicorn.run(app, host=args.host, port=args.port, reload=args.reload)
+
+
+def _run_once(args) -> None:
+    """Execute a single command and exit."""
+    config = Config.load(env_file=args.env)
+    config.working_directory = Path(args.directory).expanduser().resolve()
     orchestrator = Orchestrator(config)
 
-    if args.execute:
-        # Non-interactive: run a single command
-        async def run_once():
-            try:
-                response = await orchestrator.execute(
-                    args.execute, agent_name=args.agent
-                )
-                print_response(response)
-            except Exception as e:
-                console.print(f"[red]Error: {e}[/red]")
-                sys.exit(1)
+    async def _exec():
+        try:
+            response = await orchestrator.execute(
+                args.execute, agent_name=args.agent
+            )
+            print_response(response)
+        except Exception as e:
+            console.print(f"[red]Error: {e}[/red]")
+            sys.exit(1)
 
-        asyncio.run(run_once())
-    else:
-        # Interactive REPL
-        asyncio.run(run_repl(orchestrator))
+    asyncio.run(_exec())
+
+
+def _run_repl(args) -> None:
+    """Start the interactive REPL."""
+    config = Config.load(env_file=args.env)
+    config.working_directory = Path(args.directory).expanduser().resolve()
+    orchestrator = Orchestrator(config)
+    asyncio.run(run_repl(orchestrator))
 
 
 if __name__ == "__main__":
