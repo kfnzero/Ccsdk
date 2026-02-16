@@ -32,6 +32,7 @@ class OpenAIAgent(BaseAgent):
                 {"role": "system", "content": self._build_system_prompt()},
                 *self._conversation_history,
             ],
+            max_tokens=16384,
         )
 
         text = response.choices[0].message.content or ""
@@ -51,8 +52,11 @@ class OpenAIAgent(BaseAgent):
         self._conversation_history.append({"role": "user", "content": instruction})
         openai_tools = self._convert_tools(tools)
         all_tool_calls: list[ToolCall] = []
+        iterations = 0
 
-        while True:
+        while iterations < self.max_iterations:
+            iterations += 1
+
             response = await self.client.chat.completions.create(
                 model=self.model,
                 messages=[
@@ -60,6 +64,7 @@ class OpenAIAgent(BaseAgent):
                     *self._conversation_history,
                 ],
                 tools=openai_tools,
+                max_tokens=16384,
             )
 
             message = response.choices[0].message
@@ -88,6 +93,9 @@ class OpenAIAgent(BaseAgent):
                 tc.result = result
                 all_tool_calls.append(tc)
 
+                if self.on_tool_call:
+                    await self.on_tool_call(fn.name, args, result)
+
                 self._conversation_history.append(
                     {
                         "role": "tool",
@@ -95,6 +103,13 @@ class OpenAIAgent(BaseAgent):
                         "content": result,
                     }
                 )
+
+        return AgentResponse(
+            content=f"(reached {self.max_iterations} iteration limit)",
+            agent_name=self.name,
+            model=self.model,
+            tool_calls=all_tool_calls,
+        )
 
     @staticmethod
     def _convert_tools(tools: list[dict[str, Any]]) -> list[dict[str, Any]]:

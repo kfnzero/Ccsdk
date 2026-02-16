@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 from pathlib import Path
 from typing import Any
 
@@ -12,7 +11,11 @@ from ccsdk.agents.base import AgentResponse, BaseAgent, ToolCall
 
 
 class ClaudeAgent(BaseAgent):
-    """Agent powered by Anthropic's Claude API with native tool use."""
+    """Agent powered by Anthropic's Claude API with native tool use.
+
+    Designed to behave like Claude Code: reads files, understands context,
+    makes precise edits, and verifies changes — all in a multi-step loop.
+    """
 
     def __init__(self, api_key: str, model: str, working_directory: Path) -> None:
         super().__init__(api_key, model, working_directory)
@@ -28,7 +31,7 @@ class ClaudeAgent(BaseAgent):
 
         response = await self.client.messages.create(
             model=self.model,
-            max_tokens=4096,
+            max_tokens=16384,
             system=self._build_system_prompt(),
             messages=self._conversation_history,
         )
@@ -46,16 +49,24 @@ class ClaudeAgent(BaseAgent):
     async def execute_with_tools(
         self, instruction: str, tools: list[dict[str, Any]]
     ) -> AgentResponse:
-        """Execute an instruction with tool use, handling the tool-use loop."""
+        """Execute an instruction with tool use, handling the full agentic loop.
+
+        The agent can make up to self.max_iterations tool calls, allowing it
+        to explore the codebase, plan changes, edit files, and verify — just
+        like Claude Code.
+        """
         self._conversation_history.append({"role": "user", "content": instruction})
 
         anthropic_tools = self._convert_tools(tools)
         all_tool_calls: list[ToolCall] = []
+        iterations = 0
 
-        while True:
+        while iterations < self.max_iterations:
+            iterations += 1
+
             response = await self.client.messages.create(
                 model=self.model,
-                max_tokens=4096,
+                max_tokens=16384,
                 system=self._build_system_prompt(),
                 messages=self._conversation_history,
                 tools=anthropic_tools,
@@ -71,7 +82,7 @@ class ClaudeAgent(BaseAgent):
                 elif block.type == "tool_use":
                     tool_use_blocks.append(block)
 
-            # If no tool calls, we're done
+            # If no tool calls, the agent is done
             if not tool_use_blocks:
                 final_text = "\n".join(text_parts)
                 self._conversation_history.append(
@@ -90,15 +101,18 @@ class ClaudeAgent(BaseAgent):
                 {"role": "assistant", "content": response.content}
             )
 
-            # Process each tool call and build tool results
+            # Process each tool call
             tool_results = []
             for tool_block in tool_use_blocks:
                 tc = ToolCall(name=tool_block.name, arguments=dict(tool_block.input))
                 all_tool_calls.append(tc)
 
-                # Find the matching tool handler and execute it
                 result = await self._run_tool(tool_block.name, tool_block.input, tools)
                 tc.result = result
+
+                # Notify callback if set
+                if self.on_tool_call:
+                    await self.on_tool_call(tool_block.name, dict(tool_block.input), result)
 
                 tool_results.append(
                     {
@@ -110,9 +124,9 @@ class ClaudeAgent(BaseAgent):
 
             self._conversation_history.append({"role": "user", "content": tool_results})
 
-            # If stop_reason is "end_turn", break after processing
+            # If stop_reason is "end_turn", the agent chose to stop
             if response.stop_reason == "end_turn":
-                final_text = "\n".join(text_parts) if text_parts else "(tool execution completed)"
+                final_text = "\n".join(text_parts) if text_parts else "(completed)"
                 return AgentResponse(
                     content=final_text,
                     agent_name=self.name,
@@ -120,6 +134,14 @@ class ClaudeAgent(BaseAgent):
                     tool_calls=all_tool_calls,
                     raw_response=response,
                 )
+
+        # Hit iteration limit
+        return AgentResponse(
+            content=f"(reached {self.max_iterations} iteration limit — partial work may have been done)",
+            agent_name=self.name,
+            model=self.model,
+            tool_calls=all_tool_calls,
+        )
 
     @staticmethod
     def _extract_text(response: Any) -> str:

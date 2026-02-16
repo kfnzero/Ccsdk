@@ -6,16 +6,49 @@ import argparse
 import asyncio
 import sys
 from pathlib import Path
+from typing import Any
 
 from rich.console import Console
 from rich.markdown import Markdown
 from rich.panel import Panel
 from rich.table import Table
+from rich.live import Live
+from rich.text import Text
 
 from ccsdk.config import Config
 from ccsdk.orchestrator import Orchestrator
 
 console = Console()
+
+
+# ------------------------------------------------------------------
+# Tool call descriptions for human-friendly display
+# ------------------------------------------------------------------
+
+_TOOL_LABELS = {
+    "project_tree": "Exploring project structure",
+    "read_file": "Reading {path}",
+    "edit_file": "Editing {path}",
+    "write_file": "Writing {path}",
+    "list_directory": "Listing {path}",
+    "search_files": "Searching for {pattern}",
+    "search_content": "Searching for '{text}'",
+    "run_command": "Running: {command}",
+}
+
+
+def _describe_tool_call(name: str, args: dict[str, Any]) -> str:
+    """Build a human-readable one-liner describing a tool call."""
+    template = _TOOL_LABELS.get(name, name)
+    try:
+        # Truncate long values for display
+        display_args = {}
+        for k, v in args.items():
+            s = str(v)
+            display_args[k] = s[:80] + "..." if len(s) > 80 else s
+        return template.format(**display_args)
+    except (KeyError, IndexError):
+        return name
 
 
 def parse_command(user_input: str) -> tuple[str, str]:
@@ -58,10 +91,25 @@ def print_response(resp) -> None:
     """Pretty-print an agent response."""
     title = f"{resp.agent_name} ({resp.model})"
     if resp.tool_calls:
-        tools_used = ", ".join(tc.name for tc in resp.tool_calls)
-        title += f" | tools: {tools_used}"
+        title += f" | {len(resp.tool_calls)} tool calls"
 
     console.print(Panel(Markdown(resp.content), title=title, border_style="cyan"))
+
+    # Show a summary of what tools did
+    if resp.tool_calls:
+        edits = [tc for tc in resp.tool_calls if tc.name in ("edit_file", "write_file")]
+        commands = [tc for tc in resp.tool_calls if tc.name == "run_command"]
+        reads = [tc for tc in resp.tool_calls if tc.name == "read_file"]
+        parts = []
+        if edits:
+            files = {tc.arguments.get("path", "?") for tc in edits}
+            parts.append(f"modified {len(files)} file(s): {', '.join(sorted(files))}")
+        if commands:
+            parts.append(f"ran {len(commands)} command(s)")
+        if reads:
+            parts.append(f"read {len(reads)} file(s)")
+        if parts:
+            console.print(f"  [dim]{' | '.join(parts)}[/dim]")
 
 
 def show_help() -> None:
@@ -71,7 +119,7 @@ def show_help() -> None:
     help_text.add_column("Description")
 
     commands = [
-        ("<message>", "Send to default agent with directory tools"),
+        ("<message>", "Send to default agent — it will read/edit project files"),
         ("@claude <msg>", "Send to Claude specifically"),
         ("@gemini <msg>", "Send to Gemini specifically"),
         ("@openai <msg>", "Send to OpenAI specifically"),
@@ -97,12 +145,26 @@ async def run_repl(orchestrator: Orchestrator) -> None:
 
     shell_session = ShellSession(orchestrator.config.working_directory)
 
+    # Wire up tool call callback for real-time display
+    tool_call_count = 0
+
+    async def _on_tool_call(name: str, args: dict[str, Any], result: str) -> None:
+        nonlocal tool_call_count
+        tool_call_count += 1
+        desc = _describe_tool_call(name, args)
+        # Show tool activity inline
+        console.print(f"  [dim][{tool_call_count}] {desc}[/dim]")
+
+    for agent in orchestrator.agents.values():
+        agent.on_tool_call = _on_tool_call
+
     console.print(
         Panel(
             f"[bold]CCSDK Multi-Agent Orchestrator[/bold]\n"
             f"Working directory: [cyan]{orchestrator.config.working_directory}[/cyan]\n"
             f"Available agents: [green]{', '.join(orchestrator.available_agents()) or 'none'}[/green]\n"
             f"Default agent: [yellow]{orchestrator.default_agent or 'none'}[/yellow]\n\n"
+            f"Agents will read and modify files in this project.\n"
             f"Type [bold]/help[/bold] for commands, [bold]/quit[/bold] to exit.",
             title="Welcome",
             border_style="blue",
@@ -197,8 +259,8 @@ async def run_repl(orchestrator: Orchestrator) -> None:
 
             console.print(f"Chaining through: [yellow]{' -> '.join(agent_names)}[/yellow]")
             try:
-                with console.status("Processing chain..."):
-                    responses = await orchestrator.chain(message, agent_names)
+                tool_call_count = 0
+                responses = await orchestrator.chain(message, agent_names)
                 for resp in responses:
                     print_response(resp)
             except Exception as e:
@@ -214,8 +276,8 @@ async def run_repl(orchestrator: Orchestrator) -> None:
             if target == "all":
                 console.print("Broadcasting to all agents...")
                 try:
-                    with console.status("Waiting for all agents..."):
-                        results = await orchestrator.broadcast(message)
+                    tool_call_count = 0
+                    results = await orchestrator.broadcast(message)
                     for resp in results.values():
                         print_response(resp)
                 except Exception as e:
@@ -231,10 +293,10 @@ async def run_repl(orchestrator: Orchestrator) -> None:
             continue
 
         try:
-            with console.status(
-                f"[cyan]{agent_name or orchestrator.default_agent}[/cyan] is thinking..."
-            ):
-                response = await orchestrator.execute(message, agent_name=agent_name)
+            agent_label = agent_name or orchestrator.default_agent
+            console.print(f"[dim]{agent_label} is working...[/dim]")
+            tool_call_count = 0
+            response = await orchestrator.execute(message, agent_name=agent_name)
             print_response(response)
         except Exception as e:
             console.print(f"[red]Error: {e}[/red]")
@@ -243,7 +305,7 @@ async def run_repl(orchestrator: Orchestrator) -> None:
 def main() -> None:
     """CLI entry point with subcommands."""
     parser = argparse.ArgumentParser(
-        description="CCSDK - Multi-agent orchestrator",
+        description="CCSDK - Multi-agent orchestrator that modifies project files",
     )
     subparsers = parser.add_subparsers(dest="command")
 
@@ -252,7 +314,7 @@ def main() -> None:
         "-d", "--directory",
         type=str,
         default=".",
-        help="Working directory for agent operations (default: current directory)",
+        help="Target project directory (default: current directory)",
     )
     parser.add_argument(
         "--env",
@@ -279,7 +341,7 @@ def main() -> None:
         "-d", "--directory",
         type=str,
         default=".",
-        help="Working directory for agent operations",
+        help="Target project directory",
     )
     serve_parser.add_argument(
         "--env",
@@ -330,7 +392,7 @@ def _run_server(args) -> None:
     console.print(
         Panel(
             f"[bold]CCSDK REST API Server[/bold]\n"
-            f"Working directory: [cyan]{config.working_directory}[/cyan]\n"
+            f"Target project: [cyan]{config.working_directory}[/cyan]\n"
             f"Listening on: [green]http://{args.host}:{args.port}[/green]\n"
             f"API docs: [green]http://{args.host}:{args.port}/docs[/green]\n"
             f"Available agents: [yellow]{', '.join(config.available_agents()) or 'none'}[/yellow]",
