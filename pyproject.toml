@@ -1,0 +1,27 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "ccsdk"
+version = "0.1.0"
+description = "Multi-agent orchestrator powered by Claude SDK, with Gemini and OpenAI support"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.11"
+dependencies = [
+    "anthropic>=0.42.0",
+    "google-genai>=1.0.0",
+    "openai>=1.60.0",
+    "rich>=13.0.0",
+    "prompt-toolkit>=3.0.0",
+    "pydantic>=2.0.0",
+    "pydantic-settings>=2.0.0",
+    "python-dotenv>=1.0.0",
+]
+
+[project.scripts]
+ccsdk = "ccsdk.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/ccsdk"]
